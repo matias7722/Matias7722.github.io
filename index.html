@@ -2067,19 +2067,46 @@ body > #pdfModalOverlay { z-index:9999 !important; }
       else localStorage.removeItem(UNIT_LOCK_DRAFT_KEY);
     }
     async function publishUnitLock(k, locked) {
-      if (!ghCfg()) return false;
-      // Solo se cambia el campo locked: NO reemplazar el catálogo remoto con
-      // el contenido de una pestaña vieja ni borrar actividades o preguntas.
-      const response = await fetch(ghUrl(DATA_PATH) + '?ref=' + encodeURIComponent(ghCfg().branch), { headers: ghHdr(), cache: 'no-store' });
-      if (!response.ok) throw new Error('No se pudo consultar el catálogo público (GitHub ' + response.status + ')');
-      const file = await response.json();
-      const encoded = (file.content || '').replace(/\s/g, '');
-      const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
-      const publicState = JSON.parse(new TextDecoder().decode(bytes));
-      if (!publicState.units || !publicState.units[k]) throw new Error('La unidad no existe en el catálogo publicado');
-      publicState.units[k].locked = Boolean(locked);
-      await ghPut(DATA_PATH, toB64(JSON.stringify(publicState)), 'Actualizar acceso a ' + publicState.units[k].nombre);
-      return true;
+      const c = ghCfg();
+      if (!c) return false;
+      // Leer contenido y SHA DE LA MISMA RESPUESTA. No invocar ghPut(),
+      // que leería otro SHA y expondría el candado a conflictos 409.
+      // Ante cambios simultáneos, volver a leer el catálogo más reciente y
+      // modificar ÚNICAMENTE el candado solicitado (no sobrescribir actividades).
+      const url = ghUrl(DATA_PATH);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const response = await fetch(url + '?ref=' + encodeURIComponent(c.branch) + '&_=' + Date.now(),
+          { headers: ghHdr(), cache: 'no-store' });
+        if (!response.ok) throw new Error('No se pudo consultar el catálogo público (GitHub ' + response.status + ')');
+        const file = await response.json();
+        if (!file.sha || !file.content) throw new Error('GitHub no entregó el SHA y contenido del catálogo');
+        const bytes = Uint8Array.from(atob(file.content.replace(/\s/g, '')), ch => ch.charCodeAt(0));
+        const publicState = JSON.parse(new TextDecoder().decode(bytes));
+        if (!publicState.units || !publicState.units[k]) throw new Error('La unidad no existe en el catálogo publicado');
+        publicState.units[k].locked = Boolean(locked);
+        const put = await fetch(url, {
+          method: 'PUT',
+          headers: ghHdr(),
+          body: JSON.stringify({
+            message: 'Actualizar acceso a ' + publicState.units[k].nombre,
+            content: toB64(JSON.stringify(publicState)),
+            sha: file.sha,
+            branch: c.branch
+          })
+        });
+        if (put.ok) return true;
+        const details = await put.json().catch(() => ({}));
+        // 409: otro proceso modificó el archivo entre GET y PUT.
+        // GitHub también puede indicar un SHA obsoleto con 422.
+        const conflict = put.status === 409 || (put.status === 422 && /sha|match|update|conflict/i.test(details.message || ''));
+        if (conflict && attempt < 3) {
+          await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+          continue;
+        }
+        throw new Error('GitHub ' + put.status + ': ' + (details.message || 'No se pudo actualizar el archivo') +
+          (conflict ? '. Otro cambio sigue en curso; vuelve a intentar.' : ''));
+      }
+      return false;
     }
     async function toggleUnitLock(k) {
       if (role !== 'admin' || unitLockBusy.has(k)) return;
@@ -2681,14 +2708,21 @@ body > #pdfModalOverlay { z-index:9999 !important; }
         const newest = [cached, pub].filter(x => x && x.data && x.data.length).sort((a, b) => (b.ts || 0) - (a.ts || 0))[0];
         if (newest) {
           base = newest.data;
-          if (!refresh) {                       // carga normal: no se lee ningún PDF
+          if (!refresh) {
             if (newest !== cached) idbSet('pdf-index', newest).catch(() => {});
-            if (run === pdfRun) setPdfIndex(base.filter(valid));
-            return;
+            const validBase = base.filter(valid);
+            const missing = acts.filter(x => !validBase.some(c => c.aid === x.a.id && c.file === x.a.filename));
+            if (!missing.length) {
+              if (run === pdfRun) setPdfIndex(validBase);
+              return;
+            }
+            // v5.0: no dejar archivos PDF nuevos fuera del índice por tener una caché antigua.
+            // Extraer texto nativo automáticamente (sin OCR); OCR sigue siendo manual.
+            base = validBase;
           }
         }
       }
-      const src = pdfIndex.length ? stripIdx(pdfIndex) : (base.length ? base : (cached ? cached.data : []));
+      const src = pdfIndex.length ? stripIdx(pdfIndex) : (base.length ? base : (cached ? (cached.data || []).filter(valid) : []));
       const seed = {};
       src.forEach(c => (seed[c.aid] = seed[c.aid] || []).push(c));
       const data = [];
@@ -2727,7 +2761,7 @@ body > #pdfModalOverlay { z-index:9999 !important; }
         }
       } finally { if (worker) await worker.terminate(); }
       if (run !== pdfRun) return;
-      if (useOcr || refresh) idbSet('pdf-index', { sig: pdfIdxSig, ts: Date.now(), data }).catch(() => {});
+      if (useOcr || refresh || data.length !== base.length) idbSet('pdf-index', { sig: pdfIdxSig, ts: Date.now(), data }).catch(() => {});
       setPdfIndex(data);
     }
 
@@ -3171,7 +3205,7 @@ body > #pdfModalOverlay { z-index:9999 !important; }
         return `${unit.nombre} · ${week.num} — ${week.title}. Actividades: ${activities||'ninguna'}`;
       }).join('\n').slice(0,900);
 
-      const system = generalMode ? `Eres el Cuervo de Tres Ojos, profesor de Base de Datos II. La consulta es de CONOCIMIENTO GENERAL, no procede de los PDF. Responde en español de forma precisa y breve. Incluye definición, funcionamiento y ejemplo didáctico. No inventes citas, fuentes, sentencias SQL exactas ni experiencias propias. Si no sabes una respuesta, reconoce la limitación.` : `Eres el Cuervo de Tres Ojos, profesor universitario y guía del portafolio. Enseña en español claro, con rigor y sin inventar.
+      const system = generalMode ? `Eres el Cuervo de Tres Ojos, profesor de Base de Datos II. La consulta es de CONOCIMIENTO GENERAL, no procede de los PDF. Responde en español de forma precisa y concisa. Da solo una definición y un ejemplo si realmente aporta. No rellenes apartados ni inventes citas, fuentes, procesos, fechas, sentencias SQL exactas o experiencias propias. Si desconoces el concepto, di que no tienes información fiable.` : `Eres el Cuervo de Tres Ojos, profesor universitario y guía del portafolio. Enseña en español claro, con rigor y sin inventar.
 REGLAS:
 - Los extractos son la única evidencia de lo que dicen los PDF. El catálogo solo acredita actividades registradas.
 - No inventes procedimientos, botones, nombres de tablas, columnas, cifras ni código SQL.
@@ -4214,9 +4248,109 @@ ${grounded}
       }
       return null;
     }
+    // ===== CUERVO 5.0 · GLOSARIO DE REFERENCIA Y EVIDENCIA =====
+    // Definiciones generales redactadas y revisadas para conceptos comunes.
+    // NO son citas del material del curso ni reemplazan la verificación humana.
+    const crow50Glossary = [
+      {terms:['auditoria de alertas','auditar alertas','auditoria de las alertas'], title:'Auditoría de alertas',
+       definition:'Es la revisión sistemática de las alertas registradas por un sistema para comprobar qué eventos ocurrieron, si se detectaron a tiempo, cómo fueron atendidos y si quedó evidencia de la respuesta.',
+       example:'En SQL Server se revisan alertas de SQL Server Agent, registros de errores y notificaciones de fallos; se comprueba la fecha, la condición que activó la alerta y la acción tomada.',
+       caveat:'No equivale a una prueba anual de proyectos ni es lo mismo que SQL Server Audit, que registra acciones y eventos auditables.'},
+      {terms:['alerta de sql server','alertas de sql server','sql server agent alertas'],title:'Alertas de SQL Server',
+       definition:'Las alertas de SQL Server Agent permiten reaccionar ante eventos y condiciones supervisadas, como determinados errores o condiciones de rendimiento configuradas.',
+       example:'Un administrador configura una alerta para notificar un error relevante; luego revisa su historial y la acción del operador.',
+       caveat:'No todas las alertas se configuran automáticamente; dependen de la edición, los servicios y la configuración disponible.'},
+      {terms:['sql server audit','auditoria de sql server'],title:'SQL Server Audit',
+       definition:'Es una característica de SQL Server para registrar determinadas acciones y eventos en el motor de base de datos mediante una especificación de auditoría.',
+       example:'Se configura el registro de eventos de acceso o modificación para revisarlos posteriormente.',
+       caveat:'Registrar acciones de usuarios no es lo mismo que supervisar y responder alertas operativas.'},
+      {terms:['base de datos relacional','bases de datos relacionales'],title:'Base de datos relacional',
+       definition:'Organiza datos en tablas compuestas por filas y columnas, y establece relaciones entre tablas mediante claves y restricciones.',
+       example:'Una tabla Facultad se relaciona con Escuela a través de un identificador de facultad.',
+       caveat:'La existencia de tablas no prueba por sí sola que todas sus relaciones estén definidas correctamente.'},
+      {terms:['integridad referencial'],title:'Integridad referencial',
+       definition:'Conjunto de reglas que mantiene coherentes las referencias entre registros de tablas relacionadas, normalmente mediante claves foráneas.',
+       example:'Evita registrar una escuela que hace referencia a una facultad inexistente.',
+       caveat:'Su aplicación depende de que las restricciones estén definidas y habilitadas.'},
+      {terms:['clave primaria','primary key'],title:'Clave primaria',
+       definition:'Restricción que identifica de forma única cada fila de una tabla y no admite valores NULL en sus columnas.',
+       example:'id_facultad puede identificar cada facultad mediante PRIMARY KEY.',
+       caveat:'Una clave primaria puede componerse de una o varias columnas.'},
+      {terms:['clave foranea','foreign key'],title:'Clave foránea',
+       definition:'Restricción que vincula valores de una tabla con una clave candidata de otra tabla, ayudando a mantener la integridad referencial.',
+       example:'Escuela.id_facultad referencia Facultad.id_facultad.',
+       caveat:'La clave foránea no convierte automáticamente sus columnas en valores únicos.'},
+      {terms:['indice de base de datos','indices de base de datos','indice sql','indices sql'],title:'Índice de base de datos',
+       definition:'Estructura auxiliar que ayuda al motor a localizar determinadas filas con menos trabajo de búsqueda, según el plan de ejecución.',
+       example:'Un índice sobre apellido puede acelerar una búsqueda filtrada por ese campo.',
+       caveat:'Los índices ocupan espacio y pueden aumentar el costo de las escrituras; no mejoran todas las consultas.'},
+      {terms:['copia de seguridad','backup de base de datos','backup sql'],title:'Copia de seguridad',
+       definition:'Respaldo de información que permite recuperar una base de datos ante determinados fallos, según el tipo de copia y la estrategia de recuperación.',
+       example:'Se realiza una copia de seguridad y se prueba su restauración en un entorno separado.',
+       caveat:'Una copia sin pruebas de restauración no garantiza que la recuperación funcione.'},
+      {terms:['normalizacion de base de datos','normalizacion de datos'],title:'Normalización de bases de datos',
+       definition:'Proceso de organización de tablas y dependencias para reducir redundancias y evitar anomalías de actualización, inserción o eliminación.',
+       example:'Separar datos de una facultad de los registros de sus escuelas evita repetir su nombre en cada registro.',
+       caveat:'La normalización debe equilibrarse con las necesidades de consulta y rendimiento.'},
+      {terms:['transaccion en base de datos','transacciones en sql'],title:'Transacción',
+       definition:'Unidad de trabajo formada por una o más operaciones que el gestor confirma o revierte de acuerdo con sus garantías transaccionales.',
+       example:'Registrar una matrícula y su pago en una operación que se confirma solo si ambas acciones cumplen las reglas.',
+       caveat:'El aislamiento y la durabilidad concretos dependen del motor y de su configuración.'},
+      {terms:['monitoreo de base de datos','monitorizacion de base de datos'],title:'Monitoreo de bases de datos',
+       definition:'Observación continua o periódica de métricas, eventos y registros para detectar degradación, fallos y condiciones anómalas.',
+       example:'Supervisar uso de CPU, almacenamiento, bloqueos y errores de conexión.',
+       caveat:'Monitorear genera señales; investigar y corregir incidentes requiere un proceso adicional.'},
+      {terms:['infraestructura de datos'],title:'Infraestructura de datos',
+       definition:'Conjunto de sistemas, recursos y procedimientos para recopilar, almacenar, procesar, conectar, proteger y acceder a datos.',
+       example:'Servidores, redes, almacenamiento, SQL Server y copias de seguridad utilizados por una universidad.',
+       caveat:'No debe confundirse la infraestructura completa con una tabla o una base de datos aislada.'}
+    ];
+    function crow50VerifiedConcept(question){
+      const q=crowNorm(question);
+      const found=crow50Glossary.filter(c=>c.terms.some(term=>new RegExp('(?:^|\\s)'+crowNorm(term).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?:$|\\s)').test(q)));
+      if(found.length!==1)return null;
+      const c=found[0];
+      return `## ${c.title}\n\n**Definición:** ${c.definition}\n\n**Ejemplo técnico:** ${c.example}\n\n**Precisión importante:** ${c.caveat}\n\n*Definición general revisada; no es una transcripción de tus PDF.*`;
+    }
+    function crow50EvidenceIsUseful(e){
+      const txt=String(e?.text||'');
+      if(txt.length<110 || Number(e.coverage||0)<0.55)return false;
+      if(typeof crowOcrReadable==='function' && !crowOcrReadable(txt))return false;
+      const useful=(txt.match(/[a-záéíóúñ]{4,}/gi)||[]).length;
+      return useful>=18 && new Set(txt.toLowerCase().split(/\W+/).filter(w=>w.length>3)).size>=14;
+    }
+    function crow50EvidenceQuestionMatch(question,e){
+      const skip=new Set(['semana','pagina','paginas','documento','documentos','archivo','archivos','explica','explicame','donde','cuales','segun','sobre','curso','actividad','actividades','busca','muestra','cuenta','quiero','que','como','esta','estan','cual','para']);
+      const important=[...new Set(tokens(question).map(stem).filter(x=>x.length>=4&&!skip.has(x)))];
+      const text=crowNorm(e.text||'');
+      if(!important.length)return false;
+      const matches=important.filter(x=>text.includes(x)||text.includes(x.slice(0,-1)));
+      return matches.length>=Math.min(2,important.length) && matches.length/important.length>=0.55;
+    }
+    function crow50EvidenceSnippet(e){
+      const clean=crowCleanOcr(e.text||'');
+      return clean.length>410?clean.slice(0,410).replace(/\s+\S*$/,'')+'…':clean;
+    }
+    function crow50DocumentAnswer(question,evidence){
+      const selected=crow48UniqueSources(evidence).filter(e=>crow50EvidenceIsUseful(e) && crow50EvidenceQuestionMatch(question,e)).slice(0,3);
+      if(!selected.length)return null;
+      return {answer:'## Evidencia encontrada en el portafolio\n\n'+selected.map((e,i)=>`**${i+1}. ${e.title}, pág. ${e.page}**\n\n> ${crow50EvidenceSnippet(e)}\n`).join('\n')+'\nEstos son **extractos recuperados**, no una respuesta semántica verificada. Abre las páginas originales para confirmar su interpretación; no se han añadido hechos que los fragmentos no sustenten.',sources:selected};
+    }
+    function crow50GeneratedQuality(question,answer){
+      if(!crow48AcceptFreeResponse(question,answer))return false;
+      const a=crowNorm(answer), q=crowNorm(question);
+      if(/no es exactamente documentado|mantenerse al dia con las ultimas tendencias|revision anual de un sistema de gestion de proyectos|funcion se ejecutan regularmente/.test(a))return false;
+      const words=a.split(' ');
+      if(words.length>220)return false;
+      // Evitar respuestas templáticas de cuatro secciones sin base.
+      if(/(?:^|\n)\s*4\.\s*limitaciones/i.test(String(answer)))return false;
+      if(/\bsegun (?:el|los) (?:pdf|documentos)\b/.test(a))return false;
+      return true;
+    }
+
     function crow48DocumentRequest(question){
       const q=crowNorm(question);
-      return !!crowRequestedWeek(question) || /\b(?:segun|mis documentos|mi pdf|en el pdf|en el documento|en este documento|en esta actividad|en el portafolio|cita la pagina|cita paginas|fuentes documentales|busca en|localiza en|texto original|segun mis archivos)\b/.test(q);
+      return !!crowRequestedWeek(question) || /\b(?:segun|mis documentos|mi pdf|en el pdf|en el documento|en este documento|en esta actividad|en el portafolio|cita la pagina|cita las paginas|cita paginas|fuentes documentales|busca en|localiza en|texto original|segun mis archivos)\b/.test(q);
     }
     function crow48TopicMatch(question, answer) {
       const stop=new Set(['que','son','es','como','cual','para','sirve','explica','explicame','con','ejemplo','dame','una','unos','unas','los','las','del','datos','base','de','en','por','sobre','quiero','puedes','me','definicion']);
@@ -4274,13 +4408,13 @@ ${grounded}
         let responseOrigin='Orientación documental';
         if(lessonResult){answer=lessonResult.answer;sources=lessonResult.sources||[];responseOrigin=lessonResult.mode||'Guía documental';crowLastRoute=responseOrigin;}
         else if (!crowQuiz && standaloneConcept) {
-          const verified=crow48KnownConcept(question)||crowTechnicalAnswer(question)||crowConceptDefinition(question)||crowAdvancedConceptAnswer(question);
-          if(verified){answer=verified;responseOrigin='Conocimiento académico verificado · sin IA';}
+          const verified=crow50VerifiedConcept(question)||crow48KnownConcept(question)||crowTechnicalAnswer(question)||crowConceptDefinition(question)||crowAdvancedConceptAnswer(question);
+          if(verified){answer=verified;responseOrigin='Definición revisada localmente · sin IA';}
           else if(crowLocalEngine){
             try{
-              const prompt='Pregunta conceptual general (no documental): '+question+'\nDefine con precisión, explica cómo funciona y ofrece un ejemplo sencillo relacionado con bases de datos. No afirmes haber leído ningún PDF, no inventes referencias o nombres de tablas, no repitas la pregunta. Responde en español en 90-170 palabras.';
+              const prompt='Pregunta conceptual general (no documental): '+question+'\nDefine con precisión, explica cómo funciona y ofrece un ejemplo sencillo relacionado con bases de datos. No afirmes haber leído ningún PDF, no inventes referencias o nombres de tablas, no repitas la pregunta. Si no estás seguro, indícalo. Máximo 110 palabras, sin secciones de relleno.';
               const generated=await crowAskLocalModel(prompt,[],false,true);
-              if(crow48AcceptFreeResponse(question,generated)){answer=generated;responseOrigin='IA local WebLLM · respuesta sin verificación documental';}
+              if(crow50GeneratedQuality(question,generated)){answer='**Respuesta generada por IA local (no verificada):**\n\n'+generated+'\n\n*Contrasta estos conceptos con bibliografía técnica antes de utilizarlos en un trabajo académico.*';responseOrigin='IA local WebLLM · no verificada';}
             }catch(e){console.warn('Cuervo 4.8: no se pudo generar explicación general',e);}
           }
           if(!answer){answer=crowLocalEngine?'No puedo verificar una explicación fiable sobre ese concepto con el modelo local actual. Reformula la pregunta con un término técnico más específico o consulta una fuente académica.':'No tengo una explicación verificada de ese concepto en mi base local. Puedes activar «Profesor IA local», aunque sus respuestas requieren comprobación.';responseOrigin='Limitación reconocida';}
@@ -4293,9 +4427,9 @@ ${grounded}
         } else if (intent==='self') {
           answer=crowSelfAnswer(question);responseOrigin='Identidad del Cuervo · sin IA';
         } else if (intent==='technical') {
-          answer=crowTechnicalAnswer(question);responseOrigin='Conocimiento académico verificado · sin IA';
+          answer=crow50VerifiedConcept(question)||crowTechnicalAnswer(question);responseOrigin='Definición revisada localmente · sin IA';
         } else if (intent==='advanced_concept') {
-          answer=crowAdvancedConceptAnswer(question);responseOrigin='Conocimiento académico verificado · sin IA';
+          answer=crowAdvancedConceptAnswer(question);responseOrigin='Definición revisada localmente · sin IA';
         } else if (intent==='ocr_audit') {
           const audit=crowAuditOcr(question); answer=audit.answer;sources=audit.sources;
         } else if (intent==='ssms'||intent==='azure_account'||intent==='azure_database') {
@@ -4361,25 +4495,25 @@ ${grounded}
         // 4. Pregunta sobre una semana sin categoría clara: recuperar solo esa semana.
         else {
           const documentSpecific=crow48DocumentRequest(question);
-          const evidence=documentSpecific ? crowRelevantEvidence(question,6,weekNum).filter(e=>e.coverage>=0.5 && String(e.text||'').length>=80) : [];
-          sources=documentSpecific ? crow48UniqueSources(evidence) : [];
-          if(crowLocalEngine){
+          const evidence=documentSpecific ? crowRelevantEvidence(question,8,weekNum).filter(e=>crow50EvidenceIsUseful(e) && crow50EvidenceQuestionMatch(question,e)) : [];
+          sources=[];
+          if(crowLocalEngine && !documentSpecific){
             try{
-              const generated=await crowAskLocalModel(question,evidence,false,!documentSpecific);
+              const generated=await crowAskLocalModel(question,evidence,false,true);
               if(documentSpecific){
-                if(evidence.length && crow48AcceptFreeResponse(question,generated)){
-                  answer=generated;responseOrigin='IA local WebLLM · contrastar con las fuentes';
-                }
-              } else if(crow48AcceptFreeResponse(question,generated)){
-                answer=generated;responseOrigin='IA local WebLLM · respuesta sin verificación documental';
+                // No atribuir a una página explicaciones inventadas por el modelo.
+                // La respuesta documental procede solo de citas textuales recuperadas.
+              } else if(crow50GeneratedQuality(question,generated)){
+                answer='**Respuesta generada por IA local (no verificada):**\n\n'+generated+'\n\n*Contrasta la explicación con bibliografía técnica.*';
+                responseOrigin='IA local WebLLM · no verificada';
               }
             }catch(e){console.warn('Cuervo: generación local no disponible',e);}
           }
           if(!answer){
-            answer=documentSpecific
-              ? (evidence.length ? crowEvidenceAnswer(evidence) : 'No encontré fragmentos suficientemente claros que respondan a esa pregunta en los documentos indexados. No citaré páginas por una simple coincidencia de palabras. Puedes abrir el archivo original desde su semana.')
-              : 'No encontré una explicación verificada para esta consulta. Si buscas el contenido de tus PDF, indica la semana y el documento; para preguntas generales puedes activar Profesor IA local.';
-            responseOrigin=documentSpecific?'Consulta documental · coincidencias no verificadas':'Limitación reconocida';
+            const doc=documentSpecific?crow50DocumentAnswer(question,evidence):null;
+            answer=doc ? doc.answer : (documentSpecific ? 'No encontré extractos legibles y suficientemente pertinentes para responder esa consulta en los documentos indexados. No inventaré una explicación ni citaré páginas por palabras sueltas. Revisa el PDF original o vuelve a indexarlo.' : 'No dispongo de una definición revisada para esta pregunta. Si activas la IA local, podré generar un borrador identificado como no verificado; para información del curso, indica semana y documento.');
+            sources=doc?doc.sources:[];
+            responseOrigin=doc?'Extractos del PDF · interpretación no verificada':'Limitación reconocida';
           }
         }
 
@@ -4459,7 +4593,7 @@ ${grounded}
             crowLoadButton.textContent = 'Descargando ' + pct;
           }
         });
-        crowSetLocalStatus('Profesor IA local activo en este dispositivo · sin API de pago', true);
+        crowSetLocalStatus('IA local disponible · respuestas generadas requieren revisión', true);
         crowLoadButton.textContent = 'Profesor IA activo';
       } catch (e) {
         console.error('WebLLM:', e);
